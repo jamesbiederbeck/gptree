@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPTree</title>
+<script src="https://unpkg.com/cytoscape@3/dist/cytoscape.min.js"></script>
+<script src="https://unpkg.com/dagre@0.8/dist/dagre.min.js"></script>
+<script src="https://unpkg.com/cytoscape-dagre@2/cytoscape-dagre.js"></script>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: system-ui, -apple-system, sans-serif;
+  background: #0d1117; color: #c9d1d9;
+  height: 100dvh; display: flex; flex-direction: column;
+}
+
+/* ── toolbar ── */
+#toolbar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; background: #161b22;
+  border-bottom: 1px solid #30363d; flex-shrink: 0;
+}
+#toolbar h1 { font-size: 15px; font-weight: 700; color: #58a6ff; margin-right: 4px; }
+#prompt-input {
+  flex: 1; padding: 7px 11px; border-radius: 6px;
+  background: #21262d; border: 1px solid #30363d; color: #c9d1d9;
+  font-size: 14px; font-family: 'Menlo', 'Consolas', monospace;
+}
+#prompt-input:focus { outline: none; border-color: #58a6ff; }
+.btn {
+  padding: 7px 13px; border-radius: 6px; border: 1px solid transparent;
+  cursor: pointer; font-size: 13px; font-weight: 500; transition: opacity .15s;
+}
+.btn:hover  { opacity: .85; }
+.btn:disabled { opacity: .4; cursor: default; }
+#btn-seed  { background: #238636; border-color: #2ea043; color: #fff; }
+#btn-reset { background: #21262d; border-color: #30363d; color: #8b949e; }
+#btn-settings {
+  background: none; border: 1px solid #30363d; color: #6e7681;
+  padding: 6px 10px; font-size: 15px; line-height: 1;
+}
+#btn-settings:hover { color: #c9d1d9; border-color: #6e7681; opacity: 1; }
+
+/* ── status bar ── */
+#statusbar {
+  padding: 5px 14px; background: #161b22;
+  border-bottom: 1px solid #21262d; font-size: 12px; color: #6e7681;
+  min-height: 26px; flex-shrink: 0; font-family: monospace;
+}
+#statusbar.loading { color: #d29922; }
+#statusbar.error   { color: #f85149; }
+#statusbar.ok      { color: #3fb950; }
+
+/* ── canvas ── */
+#cy { flex: 1; }
+
+/* ── path tooltip ── */
+#path-tip {
+  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+  background: #161b22; border: 1px solid #30363d;
+  padding: 5px 14px; border-radius: 20px; font-size: 12px;
+  font-family: monospace; color: #8b949e; pointer-events: none;
+  opacity: 0; transition: opacity .15s; white-space: pre;
+  max-width: 90vw; overflow: hidden; text-overflow: ellipsis;
+}
+#path-tip.visible { opacity: 1; }
+
+/* ── settings modal ── */
+.modal {
+  position: fixed; inset: 0; background: rgba(0,0,0,.6);
+  display: flex; align-items: center; justify-content: center; z-index: 100;
+}
+.modal.hidden { display: none; }
+.modal-box {
+  background: #161b22; border: 1px solid #30363d;
+  border-radius: 10px; padding: 24px; width: 380px; max-width: 92vw;
+}
+.modal-box h2 { font-size: 15px; font-weight: 600; color: #e6edf3; margin-bottom: 16px; }
+.field-row { margin-bottom: 12px; }
+.field-row label { display: block; font-size: 12px; color: #6e7681; margin-bottom: 4px; }
+.field-row input, .field-row select {
+  width: 100%; padding: 7px 10px; border-radius: 6px;
+  background: #21262d; border: 1px solid #30363d; color: #c9d1d9; font-size: 13px;
+}
+.field-row input:focus, .field-row select:focus { outline: none; border-color: #58a6ff; }
+.field-note { font-size: 11px; color: #6e7681; margin-top: 4px; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+.btn-primary { background: #238636; border-color: #2ea043; color: #fff; }
+.btn-secondary { background: #21262d; border-color: #30363d; color: #8b949e; }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <h1>GPTree</h1>
+  <input id="prompt-input" placeholder='seed prompt — e.g. "I will"' />
+  <button id="btn-seed"     class="btn" onclick="setSeed()">Seed</button>
+  <button id="btn-reset"    class="btn" onclick="doReset()">Reset</button>
+  <button id="btn-settings" class="btn" onclick="showSettings()" title="Backend settings">⚙</button>
+</div>
+<div id="statusbar">Enter a seed prompt and tap nodes to expand the top 5 next tokens.</div>
+<div id="cy"></div>
+<div id="path-tip"></div>
+
+<!-- settings modal -->
+<div id="settings-modal" class="modal hidden">
+  <div class="modal-box">
+    <h2>Backend</h2>
+    <div class="field-row">
+      <label>Mode</label>
+      <select id="cfg-mode" onchange="onModeChange()">
+        <option value="local">Local (Python server)</option>
+        <option value="portkey">Portkey</option>
+      </select>
+      <p class="field-note" id="mode-note"></p>
+    </div>
+    <div id="portkey-fields">
+      <div class="field-row">
+        <label>API Key</label>
+        <input id="cfg-api-key" type="password" placeholder="pk-...">
+      </div>
+      <div class="field-row">
+        <label>Virtual Key</label>
+        <input id="cfg-virtual-key" type="text" placeholder="openai-...">
+      </div>
+      <div class="field-row">
+        <label>Model</label>
+        <input id="cfg-model" type="text" placeholder="gpt-4o-mini">
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="hideSettings()">Cancel</button>
+      <button class="btn btn-primary"   onclick="saveSettings()">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ── config ────────────────────────────────────────────────────────────────────
+
+let config = {};
+
+function detectMode() {
+  const h = window.location.hostname;
+  return (h === 'localhost' || h === '127.0.0.1') ? 'local' : 'portkey';
+}
+
+function loadConfig() {
+  try { config = JSON.parse(sessionStorage.getItem('gptree-config') || '{}'); } catch { config = {}; }
+  if (!config.mode) {
+    config = {mode: detectMode(), portkey: {}};
+    if (config.mode === 'portkey') {
+      showSettings();
+      status('Configure a backend to get started.', '');
+    }
+  }
+}
+
+function showSettings() {
+  document.getElementById('cfg-mode').value            = config.mode || detectMode();
+  document.getElementById('cfg-api-key').value         = config.portkey?.apiKey     || '';
+  document.getElementById('cfg-virtual-key').value     = config.portkey?.virtualKey || '';
+  document.getElementById('cfg-model').value           = config.portkey?.model      || '';
+  onModeChange();
+  document.getElementById('settings-modal').classList.remove('hidden');
+}
+
+function hideSettings() {
+  document.getElementById('settings-modal').classList.add('hidden');
+}
+
+function onModeChange() {
+  const mode = document.getElementById('cfg-mode').value;
+  document.getElementById('portkey-fields').style.display = mode === 'portkey' ? '' : 'none';
+  document.getElementById('mode-note').textContent =
+    mode === 'local'
+      ? 'Calls /seed and /tap on this origin — requires the Python server.'
+      : 'Calls Portkey directly from the browser — works on GitHub Pages.';
+}
+
+function saveSettings() {
+  config = {
+    mode: document.getElementById('cfg-mode').value,
+    portkey: {
+      apiKey:     document.getElementById('cfg-api-key').value.trim(),
+      virtualKey: document.getElementById('cfg-virtual-key').value.trim(),
+      model:      document.getElementById('cfg-model').value.trim(),
+    },
+  };
+  sessionStorage.setItem('gptree-config', JSON.stringify(config));
+  hideSettings();
+  status('Settings saved.', 'ok');
+}
+
+// ── tree state ────────────────────────────────────────────────────────────────
+
+let nodeMap   = {};   // id → {token, pid}
+let busy      = false;
+let dragState = null;
+
+function makeId() {
+  return 'n' + Math.random().toString(36).slice(2, 10).padStart(8, '0');
+}
+
+function pathToNode(id) {
+  const parts = [];
+  let cur = id;
+  while (cur) { parts.push(nodeMap[cur].token); cur = nodeMap[cur].pid; }
+  return parts.reverse().join('');
+}
+
+// ── cytoscape ─────────────────────────────────────────────────────────────────
+
+const LAYOUT = {
+  name: 'dagre', rankDir: 'LR', nodeSep: 30, rankSep: 80,
+  animate: true, animationDuration: 180, fit: false,
+};
+
+const cy = cytoscape({
+  container: document.getElementById('cy'),
+  elements: [],
+  style: [
+    {
+      selector: 'node',
+      style: {
+        'background-color': '#21262d', 'border-color': '#30363d', 'border-width': 1,
+        'color': '#c9d1d9', 'label': 'data(label)',
+        'font-family': 'Menlo, Consolas, monospace', 'font-size': 13,
+        'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'wrap',
+        'shape': 'roundrectangle', 'padding': '10px',
+        'width': 'label', 'height': 'label', 'cursor': 'pointer',
+      },
+    },
+    { selector: 'node:active', style: {'overlay-opacity': 0} },
+    {
+      selector: 'node.hover',
+      style: {'background-color': '#2d333b', 'border-color': '#58a6ff', 'border-width': 2},
+    },
+    {
+      selector: 'edge',
+      style: {
+        'width': 1.5, 'line-color': '#30363d',
+        'target-arrow-color': '#30363d', 'target-arrow-shape': 'triangle',
+        'curve-style': 'bezier', 'arrow-scale': 0.7,
+      },
+    },
+  ],
+  wheelSensitivity: 0.3, minZoom: 0.05, maxZoom: 4,
+});
+
+cy.on('tap', 'node', e => { if (!busy) tapNode(e.target.id()); });
+
+cy.on('mouseover', 'node', e => {
+  e.target.addClass('hover');
+  const id = e.target.id();
+  if (nodeMap[id]) {
+    document.getElementById('path-tip').textContent = '▸ ' + pathToNode(id);
+    document.getElementById('path-tip').classList.add('visible');
+  }
+});
+cy.on('mouseout', 'node', e => {
+  e.target.removeClass('hover');
+  document.getElementById('path-tip').classList.remove('visible');
+});
+
+cy.on('grab', 'node', e => {
+  const node = e.target;
+  const desc = node.successors('node');
+  const starts = {};
+  desc.forEach(n => { starts[n.id()] = {...n.position()}; });
+  dragState = {startPos: {...node.position()}, desc, starts};
+});
+cy.on('drag', 'node', e => {
+  if (!dragState) return;
+  const {x, y} = e.target.position();
+  const dx = x - dragState.startPos.x, dy = y - dragState.startPos.y;
+  dragState.desc.forEach(n => {
+    const s = dragState.starts[n.id()];
+    n.position({x: s.x + dx, y: s.y + dy});
+  });
+});
+cy.on('free', 'node', () => { dragState = null; });
+
+function runLayout() { cy.layout(LAYOUT).run(); }
+
+// ── API layer ─────────────────────────────────────────────────────────────────
+// Both modes return the same shapes:
+//   apiSeed → { elements: [{data}, ...] }
+//   apiTap  → { added:    [{node, edge}, ...] }
+// nodeMap is populated inside each function.
+
+async function apiSeed(prompt) {
+  if (config.mode === 'local') {
+    const r = await fetch('/seed', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({prompt}),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const data = await r.json();
+    data.elements.forEach(el => {
+      if ('token' in el.data) nodeMap[el.data.id] = {token: el.data.token, pid: el.data.pid};
+    });
+    return data;
+  }
+
+  // portkey: tokenise in JS, no LLM call needed for seed
+  const tokens = prompt.match(/\S+\s*/g) || [];
+  if (!tokens.length) throw new Error('empty prompt');
+  const elements = [];
+  let prev = null;
+  for (const tok of tokens) {
+    const id = makeId();
+    nodeMap[id] = {token: tok, pid: prev};
+    elements.push({data: {id, label: tok.trim() || '·', token: tok, pid: prev}});
+    if (prev) elements.push({data: {id: `e-${prev}-${id}`, source: prev, target: id}});
+    prev = id;
+  }
+  return {elements};
+}
+
+async function apiTap(nodeId) {
+  if (config.mode === 'local') {
+    const r = await fetch('/tap/' + nodeId, {method: 'POST'});
+    if (!r.ok) throw new Error(await r.text());
+    const data = await r.json();
+    data.added.forEach(({node}) => {
+      nodeMap[node.data.id] = {token: node.data.token, pid: node.data.pid};
+    });
+    return data;
+  }
+
+  // portkey: call API directly from browser
+  const cfg = config.portkey || {};
+  const r = await fetch('https://api.portkey.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-portkey-api-key':     cfg.apiKey     || '',
+      'x-portkey-virtual-key': cfg.virtualKey || '',
+    },
+    body: JSON.stringify({
+      model:        cfg.model || 'gpt-4o-mini',
+      messages:     [{role: 'user', content: pathToNode(nodeId)}],
+      max_tokens:   1,
+      logprobs:     true,
+      top_logprobs: 5,
+    }),
+  });
+  if (!r.ok) throw new Error(`Portkey ${r.status}: ${await r.text()}`);
+  const data = await r.json();
+  const entries = data.choices[0].logprobs.content[0].top_logprobs;
+
+  const existing = new Set();
+  cy.getElementById(nodeId).outgoers('node').forEach(n => existing.add(n.data('token')));
+
+  const added = [];
+  for (const {token, logprob} of entries.sort((a, b) => b.logprob - a.logprob)) {
+    if (existing.has(token)) continue;
+    const prob = Math.exp(logprob);
+    const id   = makeId();
+    const label = (token.trim() || '·') + '\n' + Math.round(prob * 100) + '%';
+    nodeMap[id] = {token, pid: nodeId};
+    added.push({
+      node: {data: {id, label, token, pid: nodeId}},
+      edge: {data: {id: `e-${nodeId}-${id}`, source: nodeId, target: id}},
+    });
+  }
+  return {added};
+}
+
+// ── UI ────────────────────────────────────────────────────────────────────────
+
+function status(msg, cls = '') {
+  const el = document.getElementById('statusbar');
+  el.textContent = msg;
+  el.className   = cls;
+}
+
+async function setSeed() {
+  if (busy) return;
+  const prompt = document.getElementById('prompt-input').value.trim();
+  if (!prompt) return;
+  busy = true;
+  document.getElementById('btn-seed').disabled = true;
+  status('Seeding…', 'loading');
+  try {
+    cy.elements().remove();
+    nodeMap = {};
+    const data = await apiSeed(prompt);
+    cy.add(data.elements);
+    cy.layout({...LAYOUT, animate: false, fit: true}).run();
+    status('Ready — tap any node to expand the top 5 next tokens.', 'ok');
+  } catch(e) {
+    status(e.message, 'error');
+  } finally {
+    busy = false;
+    document.getElementById('btn-seed').disabled = false;
+  }
+}
+
+async function tapNode(id) {
+  if (busy) return;
+  busy = true;
+  status('Fetching top tokens…', 'loading');
+  try {
+    const {added} = await apiTap(id);
+    if (!added.length) {
+      status('Already expanded — tap a child node to go deeper.', 'ok');
+      return;
+    }
+    added.forEach(({node, edge}) => cy.add([node, edge]));
+    runLayout();
+    status('+ ' + added.map(a => `"${a.node.data.token.trim()}"`).join('  '), 'ok');
+  } catch(e) {
+    status(e.message, 'error');
+  } finally {
+    busy = false;
+  }
+}
+
+async function doReset() {
+  if (config.mode === 'local') await fetch('/reset', {method: 'POST'});
+  cy.elements().remove();
+  nodeMap = {};
+  status('Reset.');
+}
+
+document.getElementById('prompt-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') setSeed();
+});
+
+// ── init ──────────────────────────────────────────────────────────────────────
+loadConfig();
+</script>
+</body>
+</html>
